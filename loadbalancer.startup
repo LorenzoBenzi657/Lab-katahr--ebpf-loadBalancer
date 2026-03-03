@@ -1,0 +1,41 @@
+#toServer
+ip link set dev eth1 address 00:00:00:00:00:f1
+ip address add 192.168.2.1/24 dev eth1
+
+#ToRouter
+ip link set dev eth0 address 00:00:00:00:00:f2
+ip address add 192.168.1.2/24 dev eth0
+
+echo 1 > /proc/sys/net/ipv4/ip_forward
+
+# Route per raggiungere `pc3` (192.168.3.0/24) attraverso `r1`
+ip route add 192.168.3.0/24 via 192.168.1.1
+
+cd /home && make
+ip link set dev eth0 xdp off || true
+ip link set dev eth0 xdp obj loadBalancer.o sec xdp
+
+# Calcola l'ifindex reale di eth1 e scrivilo nella DEVMAP "tx_port_map" alla chiave 0
+IFACE_OUT=eth1
+IFIDX=$(cat /sys/class/net/$IFACE_OUT/ifindex)
+
+# Converte IFIDX in 4 byte little-endian (richiesti da bpftool)
+b0=$(( IFIDX        & 255 ))
+b1=$(( (IFIDX >> 8) & 255 ))
+b2=$(( (IFIDX >>16) & 255 ))
+b3=$(( (IFIDX >>24) & 255 ))
+
+# Trova l'ID del programma XDP attaccato su eth0
+PROG_ID=$(bpftool net | awk '/^eth0\(/ && /driver id/ {print $NF}')
+
+# Trova l'ID della DEVMAP "tx_port_map" associata a quel programma
+MAP_IDS=$(bpftool prog show id "$PROG_ID" | sed -n 's/.*map_ids //p' | tr ',' ' ')
+for MID in $MAP_IDS; do
+  if bpftool map show id "$MID" | grep -q 'devmap  name tx_port_map'; then
+    DEVMAP_ID="$MID"
+    break
+  fi
+done
+
+# Aggiorna la DEVMAP per la chiave 0 con l'ifindex di eth1
+bpftool map update id "$DEVMAP_ID" key 0 0 0 0 value $b0 $b1 $b2 $b3
